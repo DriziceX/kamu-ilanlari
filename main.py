@@ -32,7 +32,7 @@ async def lifespan(app):
     sched = BackgroundScheduler(daemon=True)
     sched.add_job(do_cycle, "interval", minutes=core.SCRAPE_INTERVAL_MIN, id="cycle")
     sched.start()
-    threading.Timer(15, do_cycle).start()   # açılıştan 15 sn sonra ilk tarama
+    threading.Timer(15, lambda: do_cycle(notify=False)).start()   # açılıştan 15 sn sonra ilk tarama
     log.info("Zamanlayıcı başladı: %s dk", core.SCRAPE_INTERVAL_MIN)
     yield
     sched.shutdown(wait=False)
