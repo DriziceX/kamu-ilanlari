@@ -1,6 +1,7 @@
-# adapters.py — r.jina.ai okuma köprüsü (JS + bot koruması aşar, hafif)
+# adapters.py — jina HTML modu (render edilmiş DOM; linkler korunur)
 import re, time, random, logging, requests
 from urllib.parse import urljoin
+from bs4 import BeautifulSoup
 from core import (UA, SourceDisabledError, tr_lower, extract_date_range,
                   extract_kpss_info)
 
@@ -15,8 +16,6 @@ KURUM_RE = re.compile(
     r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü\s,.()/-]{6,90}?(?:Bakanlığı|Başkanlığı|Belediyesi|"
     r"Belediye Başkanlığı|Üniversitesi|Rektörlüğü|Genel Müdürlüğü|Kurumu|Valiliği|"
     r"Kaymakamlığı|İl Müdürlüğü|İdaresi))")
-
-MD_LINK = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 
 def kontenjan_from_text(text, kadro):
     m = re.search(r"(\d{1,4})\s*(?:kişi|adet|kadro|personel|işçi|isci)", text or "")
@@ -35,11 +34,13 @@ class BaseSourceAdapter:
         time.sleep(random.uniform(*self.delay_range))
 
     def _get_md(self, url):
+        # jina'ya RENDER EDİLMİŞ HTML istiyoruz (X-Return-Format: html)
         self._wait()
         try:
             r = requests.get(JINA + url, timeout=45,
                              headers={"User-Agent": UA["User-Agent"],
-                                      "Accept": "text/plain"})
+                                      "X-Return-Format": "html",
+                                      "Accept": "text/html"})
             if r.status_code == 429:
                 log.warning("%s: jina hız sınırı, bu tur atlanıyor", self.name)
                 return ""
@@ -56,42 +57,44 @@ class BaseSourceAdapter:
 
 class GenericHtmlAdapter(BaseSourceAdapter):
     LIST_URL = ""
-    LINK_HINT = r"(ilan|detay|kod=|/ilan/|ilansayfa|personel|al[mı]m|kadro|isealim|basvuru)"
+    LINK_HINT = r"(/ilan/|ilansayfa|detay|kod=|db/|/ilan\b)"
 
     def list_new_ads(self):
-        md = self._get_md(self.LIST_URL)
-        if not md:
+        html = self._get_md(self.LIST_URL)
+        if not html:
             return []
+        soup = BeautifulSoup(html, "html.parser")
         stubs, seen = [], set()
-        for txt, href in MD_LINK.findall(md):
-            txt = txt.strip()
-            if not (8 <= len(txt) <= 240):
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            txt = a.get_text(" ", strip=True)
+            if not re.search(self.LINK_HINT, href):
                 continue
-            if not re.search(self.LINK_HINT, href + " " + tr_lower(txt)):
+            if not (8 <= len(txt) <= 240):
                 continue
             url = urljoin(self.LIST_URL, href)
             if url in seen or url.rstrip("/") == self.LIST_URL.rstrip("/"):
                 continue
             seen.add(url)
             stubs.append({"id": url, "baslik": txt, "url": url})
-        return stubs[:25]
+        return stubs[:15]
 
     def get_detail(self, stub):
-        md = self._get_md(stub["url"])
-        text = md or ""
-        baslik = stub["baslik"]
-        for ln in text.splitlines():
-            s = ln.strip()
-            if s.startswith("# "):
-                baslik = s[2:].strip() or baslik
-                break
+        html = self._get_md(stub["url"])
+        if not html:
+            return {"baslik": stub["baslik"], "kurum": "", "alim_turu": "Kamu Personeli",
+                    "sehir": "", "kaynak_url": stub["url"], "basvuru_url": stub["url"],
+                    "resmi_ilan_url": stub["url"], "kontenjan_tablosu": [], "tam_metin": ""}
+        soup = BeautifulSoup(html, "html.parser")
+        h = soup.find(["h1", "h2", "h3"])
+        text = soup.get_text("\n")
+        baslik = (h.get_text(strip=True) if h else stub["baslik"])
         km = KURUM_RE.search(baslik + " " + text[:3000])
         sm = re.search(r"(?:İl|Şehir|İli)\s*[:：]?\s*([^\n]{3,60})", text)
         basvuru = stub["url"]
-        for t2, h2 in MD_LINK.findall(text):
-            if any(d in h2 for d in BASVURU_DOMAINS):
-                basvuru = urljoin(stub["url"], h2)
-                break
+        for a in soup.find_all("a", href=True):
+            if any(d in a["href"] for d in BASVURU_DOMAINS):
+                basvuru = urljoin(stub["url"], a["href"]); break
         return {"baslik": baslik,
                 "kurum": km.group(1).strip() if km else "",
                 "alim_turu": "Kamu Personeli",
@@ -102,17 +105,10 @@ class GenericHtmlAdapter(BaseSourceAdapter):
                 "kontenjan_tablosu": kontenjan_from_text(text, baslik),
                 "tam_metin": text[:20000]}
 
-class KamuIlansbbAdapter(GenericHtmlAdapter):
-    name = "kamuilansbb"
-    base_url = "https://kamuilan.sbb.gov.tr"
-    LIST_URL = base_url + "/"
-    LINK_HINT = r"(ilandetay|kod=)"
-
 class IlanGovAdapter(GenericHtmlAdapter):
     name = "ilan_gov"
     base_url = "https://www.ilan.gov.tr"
     LIST_URL = base_url + "/ilan/kategori/44/kamu-personel-alim-ve-sinavlari"
-    LINK_HINT = r"(/ilan/|ilansayfa|detay|kod=|db/)"
 
 class KariyerKapisiAdapter(GenericHtmlAdapter):
     name = "kariyerkapisi"
@@ -120,26 +116,15 @@ class KariyerKapisiAdapter(GenericHtmlAdapter):
     LIST_URL = base_url + "/isealim"
     LINK_HINT = r"(/ilan|detay|basvuru|kod=)"
 
-class IskurAdapter(BaseSourceAdapter):
-    name = "iskur"
-    base_url = "https://esube.iskur.gov.tr"
-    LIST_URL = base_url + "/istihdam/AcikisilanAra.aspx"
+# SBB bölge engeli koydu (debug'da kanıtlandı) -> devre dışı.
+# Yerel Yönetimler yabancı IP'ye kapalı, İŞKUR/RG ilanları zaten ilan.gov.tr'de derleniyor.
+class OffAdapter(BaseSourceAdapter):
+    def __init__(self, name, base_url=""):
+        super().__init__()
+        self.name = name; self.base_url = base_url
     def list_new_ads(self): return []
     def get_detail(self, stub): return {}
 
-class ResmiGazeteAdapter(BaseSourceAdapter):
-    name = "resmigazete"
-    base_url = "https://www.resmigazete.gov.tr"
-    LIST_URL = base_url + "/"
-    def list_new_ads(self): return []
-    def get_detail(self, stub): return {}
-
-class YerelYonetimlerAdapter(BaseSourceAdapter):
-    name = "yerelyonetimler"
-    base_url = "https://yerelyonetimler.csb.gov.tr"
-    LIST_URL = base_url + "/duyurular"
-    def list_new_ads(self): return []
-    def get_detail(self, stub): return {}
-
-ALL_ADAPTERS = [KamuIlansbbAdapter, IlanGovAdapter, KariyerKapisiAdapter,
-                IskurAdapter, ResmiGazeteAdapter, YerelYonetimlerAdapter]
+ALL_ADAPTERS = [IlanGovAdapter, KariyerKapisiAdapter,
+                OffAdapter("kamuilansbb"), OffAdapter("iskur"),
+                OffAdapter("resmigazete"), OffAdapter("yerelyonetimler")]
