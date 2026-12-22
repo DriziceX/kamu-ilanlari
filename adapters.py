@@ -1,26 +1,12 @@
-# adapters.py — SBB + ilan.gov.tr odaklı (diğerleri ileride açılır)
-import re, time, random, logging, requests
+# adapters.py — gerçek tarayıcı (Playwright); bot/JS/WAF artık engel değil
+import re, time, random, logging
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 from core import (UA, SourceDisabledError, tr_lower, extract_date_range,
                   extract_kpss_info)
 
 log = logging.getLogger("ilan.adapters")
-
-# Tam tarayıcı imzası: kamu WAF'larını aşmak için
-BROWSER_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-}
 
 BASVURU_DOMAINS = ["kariyerkapisi.gov.tr", "kariyerkapisi.cbiko.gov.tr",
                    "esube.iskur.gov.tr", "resmigazete.gov.tr", "osym.gov.tr",
@@ -29,7 +15,7 @@ BASVURU_DOMAINS = ["kariyerkapisi.gov.tr", "kariyerkapisi.cbiko.gov.tr",
 KURUM_RE = re.compile(
     r"([A-ZÇĞİÖŞÜ][\wÇĞİÖŞÜçğıöşü\s,.()/-]{6,90}?(?:Bakanlığı|Başkanlığı|Belediyesi|"
     r"Belediye Başkanlığı|Üniversitesi|Rektörlüğü|Genel Müdürlüğü|Kurumu|Valiliği|"
-    r"Kaymakamlığı|İl Müdürlüğü|İdaresi|Başkanlığı))")
+    r"Kaymakamlığı|İl Müdürlüğü|İdaresi))")
 
 def find_basvuru_link(soup, page_url):
     for a in soup.find_all("a", href=True):
@@ -42,64 +28,77 @@ def find_basvuru_link(soup, page_url):
     return page_url
 
 def kontenjan_from_text(text, kadro):
-    m = re.search(r"(\d{1,4})\s*(?:kişi|adet|kadro|personel|işçi)", text or "")
+    m = re.search(r"(\d{1,4})\s*(?:kişi|adet|kadro|personel|işçi|isci)", text or "")
     if not m:
         m = re.search(r"(?:Kontenjan|Alınacak|Açık İş|Kadro)\s*(?:Sayısı)?\s*[:：]?\s*(\d{1,4})", text or "")
     if m:
         return [{"kadro": kadro, "adet": int(m.group(1))}]
     return []
 
+def browser_html(url):
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True,
+                              args=["--no-sandbox", "--disable-dev-shm-usage"])
+        ctx = b.new_context(
+            user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
+            locale="tr-TR", viewport={"width": 1280, "height": 900})
+        pg = ctx.new_page()
+        try:
+            pg.goto(url, timeout=45000, wait_until="domcontentloaded")
+            pg.wait_for_timeout(2500)
+            return pg.content()
+        finally:
+            b.close()
+
 class BaseSourceAdapter:
     name = "base"
     base_url = ""
     delay_range = (2.0, 3.0)
 
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(BROWSER_HEADERS)
-
     def _wait(self):
         time.sleep(random.uniform(*self.delay_range))
 
-    def _get(self, url, **kw):
+    def _get_html(self, url):
         self._wait()
-        r = self.session.get(url, timeout=25, allow_redirects=True, **kw)
-        if r.status_code == 403:
-            raise SourceDisabledError(f"{self.name}: HTTP 403")
-        r.raise_for_status()
-        return r
+        try:
+            return browser_html(url)
+        except Exception as e:
+            msg = str(e)
+            if "403" in msg or "Forbidden" in msg:
+                raise SourceDisabledError(f"{self.name}: 403")
+            raise
 
     def list_new_ads(self):
         raise NotImplementedError
-
     def get_detail(self, stub):
         raise NotImplementedError
 
 class GenericHtmlAdapter(BaseSourceAdapter):
     LIST_URL = ""
-    LINK_HINT = r"(ilan|duyuru|personel|al[mı]m|kadro|isealim|detay|kod=)"
+    LINK_HINT = r"(ilan|detay|kod=|/ilan/|ilansayfa|personel|al[mı]m|kadro)"
 
     def list_new_ads(self):
-        r = self._get(self.LIST_URL)
-        soup = BeautifulSoup(r.text, "html.parser")
+        html = self._get_html(self.LIST_URL)
+        soup = BeautifulSoup(html, "html.parser")
         stubs, seen = [], set()
         for a in soup.find_all("a", href=True):
             txt = a.get_text(" ", strip=True)
             href = a["href"]
-            if not (12 <= len(txt) <= 220):
+            if not (10 <= len(txt) <= 240):
                 continue
             if not re.search(self.LINK_HINT, href + " " + tr_lower(txt)):
                 continue
             url = urljoin(self.LIST_URL, href)
-            if url in seen or url == self.LIST_URL:
+            if url in seen or url.rstrip("/") == self.LIST_URL.rstrip("/"):
                 continue
             seen.add(url)
             stubs.append({"id": url, "baslik": txt, "url": url})
-        return stubs[:30]
+        return stubs[:25]
 
     def get_detail(self, stub):
-        r = self._get(stub["url"])
-        soup = BeautifulSoup(r.text, "html.parser")
+        html = self._get_html(stub["url"])
+        soup = BeautifulSoup(html, "html.parser")
         h = soup.find(["h1", "h2", "h3"])
         text = soup.get_text("\n")
         baslik = (h.get_text(strip=True) if h else stub["baslik"])
@@ -116,56 +115,44 @@ class GenericHtmlAdapter(BaseSourceAdapter):
                 "tam_metin": text}
 
 class KamuIlansbbAdapter(GenericHtmlAdapter):
-    # ANA KAYNAK: tüm kamu personel alımlarını derler (bakanlık+belediye+üniv+RG)
     name = "kamuilansbb"
     base_url = "https://kamuilan.sbb.gov.tr"
     LIST_URL = base_url + "/"
+    LINK_HINT = r"(ilandetay|ilandetay|kod=)"
 
 class IlanGovAdapter(GenericHtmlAdapter):
     name = "ilan_gov"
     base_url = "https://www.ilan.gov.tr"
     LIST_URL = base_url + "/ilan/kategori/44/kamu-personel-alim-ve-sinavlari"
+    LINK_HINT = r"(/ilan/|ilansayfa|detay|kod=|db/)"
 
 class KariyerKapisiAdapter(GenericHtmlAdapter):
-    # JS ile doluyor; BeautifulSoup göremez. İleride API ile açılır.
     name = "kariyerkapisi"
     base_url = "https://kariyerkapisi.gov.tr"
     LIST_URL = base_url + "/isealim"
-    def list_new_ads(self):
-        return []
-    def get_detail(self, stub):
-        return {}
+    LINK_HINT = r"(/ilan|detay|basvuru|kod=)"
 
 class IskurAdapter(BaseSourceAdapter):
-    # Detay 503 (rate limit). İleride JSON API ile açılır.
     name = "iskur"
     base_url = "https://esube.iskur.gov.tr"
     delay_range = (5.0, 10.0)
     LIST_URL = base_url + "/istihdam/AcikisilanAra.aspx"
-    def list_new_ads(self):
-        return []
-    def get_detail(self, stub):
-        return {}
+    def list_new_ads(self): return []
+    def get_detail(self, stub): return {}
 
 class ResmiGazeteAdapter(BaseSourceAdapter):
-    # RG ilanları SBB'de zaten derleniyor. Ayrı PDF bölümü ileride.
     name = "resmigazete"
     base_url = "https://www.resmigazete.gov.tr"
     LIST_URL = base_url + "/"
-    def list_new_ads(self):
-        return []
-    def get_detail(self, stub):
-        return {}
+    def list_new_ads(self): return []
+    def get_detail(self, stub): return {}
 
 class YerelYonetimlerAdapter(BaseSourceAdapter):
-    # Yabancı IP engeli; belediye ilanları SBB'de zaten var.
     name = "yerelyonetimler"
     base_url = "https://yerelyonetimler.csb.gov.tr"
     LIST_URL = base_url + "/duyurular"
-    def list_new_ads(self):
-        return []
-    def get_detail(self, stub):
-        return {}
+    def list_new_ads(self): return []
+    def get_detail(self, stub): return {}
 
 ALL_ADAPTERS = [KamuIlansbbAdapter, IlanGovAdapter, KariyerKapisiAdapter,
                 IskurAdapter, ResmiGazeteAdapter, YerelYonetimlerAdapter]
