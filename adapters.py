@@ -1,4 +1,4 @@
-# adapters.py — kisa, 2 kaynak (ilan.gov.tr + Kariyer Kapisi), jina HTML modu
+# adapters.py — kisa, 2 kaynak, jina HTML modu (playwright yok)
 import re, time, random, requests
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
