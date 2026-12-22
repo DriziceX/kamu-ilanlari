@@ -1,6 +1,6 @@
-# main.py — Web arayüzü + zamanlayıcı + CLI + debug
+# main.py — Web arayüzü + zamanlayıcı + CLI + durum kartı + debug
 import os, json, threading, logging, argparse, sqlite3
-from datetime import date
+from datetime import date, datetime
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
@@ -22,10 +22,16 @@ core.init_db(con)
 ADAPTERS = [cls() for cls in ad_mod.ALL_ADAPTERS]
 
 _scan_lock = threading.Lock()
+_SON_OZET = {}
+_SON_TUR = ""
 
 def do_cycle(notify=True):
+    global _SON_OZET, _SON_TUR
     with _scan_lock:
-        return core.run_cycle(con, ADAPTERS, notify=notify)
+        ozet = core.run_cycle(con, ADAPTERS, notify=notify)
+        _SON_OZET = ozet
+        _SON_TUR = datetime.now().strftime("%H:%M")
+        return ozet
 
 @asynccontextmanager
 async def lifespan(app):
@@ -47,15 +53,20 @@ TMPL = Template("""<!doctype html>
 <link rel="manifest" href="/manifest.json">
 <title>Kamu İlanları</title>
 <style>
-:root{--bg:#0b1220;--card:#141c2f;--fg:#e8ecf5;--mut:#93a0b8;--acc:#4da3ff;--ok:#39d98a;--warn:#ffb020}
+:root{--bg:#0b1220;--card:#141c2f;--fg:#e8ecf5;--mut:#93a0b8;--acc:#4da3ff;--ok:#39d98a;--warn:#ffb020;--bad:#ff5d5d}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
-header{position:sticky;top:0;background:var(--bg);padding:10px 12px;border-bottom:1px solid #223}
+header{position:sticky;top:0;background:var(--bg);padding:10px 12px;border-bottom:1px solid #223;z-index:5}
 h1{font-size:17px;margin:0 0 8px}
 form{display:flex;flex-wrap:wrap;gap:6px}
 input,select{background:#1b2438;color:var(--fg);border:1px solid #2a3654;border-radius:8px;padding:8px;font-size:14px;min-width:0}
 input[name=q]{flex:1;min-width:120px}
 button{background:var(--acc);border:0;color:#04101f;border-radius:8px;padding:8px 14px;font-weight:600}
-main{padding:10px 12px 30px}
+.sys{background:#10182b;border:1px solid #2a3654;border-radius:10px;padding:10px 12px;margin:0 12px 10px;font-size:13px}
+.sys b{color:var(--acc)}
+.sys .row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.sys .src{border-radius:6px;padding:2px 7px;background:#1b2438;border:1px solid #2a3654}
+.src.ok{color:var(--ok)} .src.bad{color:var(--bad)} .src.idle{color:var(--mut)}
+main{padding:0 12px 30px}
 .card{background:var(--card);border:1px solid #223050;border-radius:12px;margin-bottom:10px;overflow:hidden}
 .card.exp{opacity:.55}
 .chead{display:flex;gap:8px;padding:12px;align-items:flex-start}
@@ -85,8 +96,17 @@ ul{margin:6px 0;padding-left:18px}
 <input name="sehir" placeholder="Şehir" value="{{ q.get('sehir','') }}" style="max-width:90px">
 <button>Filtrele</button>
 </form></header>
+<div class="sys">
+<b>Sistem durumu</b> — son tur {{ ozet.zaman or '—' }}:
+bulunan <b>{{ ozet.bulunan }}</b>, yeni <b>{{ ozet.yeni }}</b>, birleşen {{ ozet.birlesen }}, hatalı {{ ozet.hatali }}
+<div class="row">
+{% for s in durum %}
+<span class="src {{ 'ok' if s.son_basarili and not s.son_hata else ('bad' if s.son_hata else 'idle') }}">{{ s.kaynak }}{% if s.son_hata %}: {{ s.son_hata[:40] }}{% endif %}</span>
+{% endfor %}
+</div>
+</div>
 <main>
-{% if not items %}<div class="empty">Henüz ilan yok. İlk tarama açılıştan ~15 sn sonra başlar.</div>{% endif %}
+{% if not items %}<div class="empty">Henüz ilan yok. Üstteki kutuda bulunan sayısı >0 ise biraz bekle, sayfayı yenile.</div>{% endif %}
 {% for it in items %}
 <div class="card {{ 'exp' if it.gun=='süresi geçti' }}">
  <div class="chead">
@@ -128,6 +148,17 @@ def manifest():
     return Response(json.dumps(MANIFEST, ensure_ascii=False),
                     media_type="application/manifest+json")
 
+def durum_listesi():
+    out = []
+    for a in ADAPTERS:
+        st = core.get_state(con, a.name)
+        st = dict(st) if st else {}
+        out.append({"kaynak": a.name, "disabled": core.is_disabled(con, a.name),
+                    "son_basarili": st.get("son_basarili"),
+                    "son_hata": st.get("son_hata"),
+                    "hata_sayisi": st.get("hata_sayisi")})
+    return out
+
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     q = request.query_params
@@ -151,7 +182,9 @@ def index(request: Request):
                 pass
         d["gun"] = gun
         items.append(d)
-    return TMPL.render(items=items, q=q, kaynaklar=[a.name for a in ADAPTERS])
+    ozet = dict(_SON_OZET); ozet["zaman"] = _SON_TUR
+    return TMPL.render(items=items, q=q, kaynaklar=[a.name for a in ADAPTERS],
+                       ozet=ozet, durum=durum_listesi())
 
 @app.get("/api/ilanlar")
 def api_ilanlar(request: Request):
@@ -164,15 +197,7 @@ def api_ilanlar(request: Request):
 
 @app.get("/api/durum")
 def durum():
-    out = []
-    for a in ADAPTERS:
-        st = core.get_state(con, a.name)
-        st = dict(st) if st else {}
-        out.append({"kaynak": a.name, "disabled": core.is_disabled(con, a.name),
-                    "son_basarili": st.get("son_basarili"),
-                    "son_hata": st.get("son_hata"),
-                    "hata_sayisi": st.get("hata_sayisi")})
-    return out
+    return durum_listesi()
 
 @app.get("/health")
 def health():
@@ -189,16 +214,13 @@ def scan(token: str = ""):
 def debug(source: str = "", token: str = ""):
     if not core.SCAN_TOKEN or token != core.SCAN_TOKEN:
         raise HTTPException(403, "geçersiz token")
-    from bs4 import BeautifulSoup
     ad = next((x for x in ADAPTERS if x.name == source), ADAPTERS[0])
     out = {"kaynak": ad.name, "list_url": getattr(ad, "LIST_URL", "")}
     try:
-        r = ad._get(ad.LIST_URL)
-        out["status"] = r.status_code
-        out["html_bas"] = r.text[:400]
-        soup = BeautifulSoup(r.text, "html.parser")
-        out["linkler"] = [(a.get_text(" ", strip=True)[:50], a["href"])
-                          for a in soup.find_all("a", href=True)[:10]]
+        md = ad._get_md(ad.LIST_URL)
+        out["md_uzunluk"] = len(md)
+        out["md_bas"] = md[:500]
+        out["stub_sayisi"] = len(ad.list_new_ads())
     except Exception as e:
         out["hata"] = str(e)[:200]
     return out
