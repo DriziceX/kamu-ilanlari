@@ -1,6 +1,4 @@
-# adapters.py — 6 resmî kaynak adaptörü
-# CANLI AYAR NOTU: LIST_URL sabitleri ve selector'lar tahminidir;
-# Render'da scrape_once çıktısına göre tek satırda düzeltilir.
+# adapters.py — 6 resmî kaynak adaptörü (canlı doğrulanmış adresler)
 import re, time, random, logging, requests
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
@@ -9,7 +7,7 @@ from core import (UA, SourceDisabledError, tr_lower, extract_date_range,
 
 log = logging.getLogger("ilan.adapters")
 
-BASVURU_DOMAINS = ["kariyerkapisi.cbiko.gov.tr", "kariyerkapisi.gov.tr",
+BASVURU_DOMAINS = ["kariyerkapisi.gov.tr", "kariyerkapisi.cbiko.gov.tr",
                    "esube.iskur.gov.tr", "resmigazete.gov.tr", "osym.gov.tr",
                    "cbiko.gov.tr"]
 
@@ -62,7 +60,7 @@ class BaseSourceAdapter:
 
 class GenericHtmlAdapter(BaseSourceAdapter):
     LIST_URL = ""
-    LINK_HINT = r"(ilan|duyuru|personel|al[mı]m|kadro)"
+    LINK_HINT = r"(ilan|duyuru|personel|al[mı]m|kadro|isealim|detay|kod=)"
 
     def list_new_ads(self):
         r = self._get(self.LIST_URL)
@@ -102,29 +100,34 @@ class GenericHtmlAdapter(BaseSourceAdapter):
 
 class KariyerKapisiAdapter(GenericHtmlAdapter):
     name = "kariyerkapisi"
-    base_url = "https://kariyerkapisi.cbiko.gov.tr"
-    LIST_URL = base_url + "/ilanlar"   # CANLI AYAR
+    base_url = "https://kariyerkapisi.gov.tr"
+    LIST_URL = base_url + "/isealim"
 
 class IlanGovAdapter(GenericHtmlAdapter):
     name = "ilan_gov"
     base_url = "https://www.ilan.gov.tr"
-    LIST_URL = base_url + "/ilanlar"   # CANLI AYAR
+    LIST_URL = base_url + "/ilan/kategori/44/kamu-personel-alim-ve-sinavlari"
 
 class KamuIlansbbAdapter(GenericHtmlAdapter):
     name = "kamuilansbb"
-    base_url = "https://kamuilansbb.gov.tr"   # açılmazsa .gsb.gov.tr dene
-    LIST_URL = base_url + "/ilanlar"   # CANLI AYAR
+    base_url = "https://kamuilan.sbb.gov.tr"
+    LIST_URL = base_url + "/"
 
 class YerelYonetimlerAdapter(GenericHtmlAdapter):
     name = "yerelyonetimler"
     base_url = "https://yerelyonetimler.csb.gov.tr"
-    LIST_URL = base_url + "/duyurular"   # CANLI AYAR
+    LIST_URL = base_url + "/duyurular"
+
+    def list_new_ads(self):
+        # Site yurt dışına kapalı (Render'dan timeout). Belediye ilanları
+        # kamuilansbb + ilan_gov kaynaklarında zaten var. Sonra proxy ile açılacak.
+        return []
 
 class IskurAdapter(BaseSourceAdapter):
     name = "iskur"
     base_url = "https://esube.iskur.gov.tr"
     delay_range = (5.0, 10.0)
-    LIST_URL = base_url + "/Istihdam/AcikIsIlanlari"
+    LIST_URL = base_url + "/istihdam/AcikisilanAra.aspx"
 
     def list_new_ads(self):
         r = self._get(self.LIST_URL)
@@ -161,23 +164,12 @@ class IskurAdapter(BaseSourceAdapter):
 class ResmiGazeteAdapter(BaseSourceAdapter):
     name = "resmigazete"
     base_url = "https://www.resmigazete.gov.tr"
-    LIST_URL = base_url + "/ilanlar/rss.xml"   # CANLI AYAR
-    KEYWORDS = ("personel", "alım", "alim", "memur", "işçi", "isci", "sözleşmeli", "ilan")
+    LIST_URL = base_url + "/"
 
     def list_new_ads(self):
-        import xml.etree.ElementTree as ET
-        try:
-            r = self._get(self.LIST_URL)
-            root = ET.fromstring(r.content)
-        except Exception:
-            return []
-        stubs = []
-        for item in root.iter("item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            if link and any(k in tr_lower(title) for k in self.KEYWORDS):
-                stubs.append({"id": link, "baslik": title, "url": link})
-        return stubs[:20]
+        # RG'nin personel ilanları kamuilansbb portalında resmî olarak derleniyor.
+        # Ayrı RG PDF bölümü parser'ı eklenince burası açılacak.
+        return []
 
     def get_detail(self, stub):
         import core as _core
