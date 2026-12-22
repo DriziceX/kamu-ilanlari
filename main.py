@@ -1,4 +1,4 @@
-# main.py — Web arayüzü + zamanlayıcı + CLI
+# main.py — Web arayüzü + zamanlayıcı + CLI + debug
 import os, json, threading, logging, argparse, sqlite3
 from datetime import date
 from contextlib import asynccontextmanager
@@ -32,7 +32,7 @@ async def lifespan(app):
     sched = BackgroundScheduler(daemon=True)
     sched.add_job(do_cycle, "interval", minutes=core.SCRAPE_INTERVAL_MIN, id="cycle")
     sched.start()
-    threading.Timer(15, lambda: do_cycle(notify=False)).start()   # açılıştan 15 sn sonra ilk tarama
+    threading.Timer(15, lambda: do_cycle(notify=False)).start()
     log.info("Zamanlayıcı başladı: %s dk", core.SCRAPE_INTERVAL_MIN)
     yield
     sched.shutdown(wait=False)
@@ -184,6 +184,24 @@ def scan(token: str = ""):
         raise HTTPException(403, "geçersiz token")
     threading.Thread(target=do_cycle, daemon=True).start()
     return {"status": "started"}
+
+@app.get("/api/debug")
+def debug(source: str = "", token: str = ""):
+    if not core.SCAN_TOKEN or token != core.SCAN_TOKEN:
+        raise HTTPException(403, "geçersiz token")
+    from bs4 import BeautifulSoup
+    ad = next((x for x in ADAPTERS if x.name == source), ADAPTERS[0])
+    out = {"kaynak": ad.name, "list_url": getattr(ad, "LIST_URL", "")}
+    try:
+        r = ad._get(ad.LIST_URL)
+        out["status"] = r.status_code
+        out["html_bas"] = r.text[:400]
+        soup = BeautifulSoup(r.text, "html.parser")
+        out["linkler"] = [(a.get_text(" ", strip=True)[:50], a["href"])
+                          for a in soup.find_all("a", href=True)[:10]]
+    except Exception as e:
+        out["hata"] = str(e)[:200]
+    return out
 
 def main():
     p = argparse.ArgumentParser()
