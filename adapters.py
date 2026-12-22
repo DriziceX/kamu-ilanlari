@@ -1,7 +1,7 @@
 # adapters.py — 6 resmî kaynak adaptörü
 # CANLI AYAR NOTU: LIST_URL sabitleri ve selector'lar tahminidir;
 # Render'da scrape_once çıktısına göre tek satırda düzeltilir.
-import re, time, random, logging
+import re, time, random, logging, requests
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from core import (UA, SourceDisabledError, tr_lower, extract_date_range,
